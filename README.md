@@ -86,6 +86,16 @@ xcrun actool icon/AppIcon.icon --compile icon/out --platform macosx \
 
 - It relies on undocumented Stage Manager behaviour and on Steam's current process layout
   (`com.valvesoftware.steam` and `com.valvesoftware.steam.helper`); either could change.
+- Use at your own risk. SteamStage hides and repositions another app's window and adds a custom icon
+  inside Steam's own folder (`Steam Helper.app`); it never injects code into Steam.
+
+## License
+
+The code is released under the [MIT License](LICENSE). That covers the code only, not the artwork:
+
 - Not affiliated with or endorsed by Valve. Steam and the Steam logo are trademarks of Valve
-  Corporation; the icon artwork here is derived from the Steam logo, so think before making this
-  repository public.
+  Corporation. The icon files under `icon/` are derived from the Steam logo and remain Valve's; if
+  you redistribute a build commercially, or just want to be safe, replace them with your own
+  artwork, or delete the `icon/` folder and the app builds with the default icon. (The Steam
+  icon that SteamStage puts on `Steam Helper.app` is read from your own Steam install at run
+  time, not from this repository.)

@@ -7,7 +7,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 # Icon compiled from icon/AppIcon.icon with: xcrun actool AppIcon.icon --compile out --platform macosx
 #   --minimum-deployment-target 26.0 --app-icon AppIcon --output-partial-info-plist out/partial.plist
-cp icon/out/AppIcon.icns icon/out/Assets.car "$APP/Contents/Resources/"
+# The icon is optional: without icon/out/ the app simply gets the default icon.
+if [ -f icon/out/AppIcon.icns ] && [ -f icon/out/Assets.car ]; then
+    cp icon/out/AppIcon.icns icon/out/Assets.car "$APP/Contents/Resources/"
+fi
 swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/SteamStage"
 cp Info.plist "$APP/Contents/Info.plist"
 # Sign with a local Apple Development identity if there is one: its signature stays the same
