@@ -9,20 +9,31 @@ treat that window as part of the Steam app. Out of the box that means:
 - Steam's window stays on screen when you switch to another app or click the desktop.
 - Picking Steam from the Stage Manager strip adds it to the current stage instead of replacing it.
 
-SteamStage fixes both without modifying or injecting anything into Steam.
+SteamStage fixes both, without injecting anything into Steam or changing its code.
 
 ## What it does
 
-- **Hides Steam when you switch away.** When another regular app comes to the front, Steam Helper is
-  hidden through the Accessibility API (the `AXHidden` attribute; `NSRunningApplication.hide()` is
-  refused for background-style apps). It is shown again when Steam comes forward.
-- **Stand-in window.** SteamStage keeps a plain window titled "Steam" that Stage Manager *can*
-  manage. Bringing Steam forward first brings that window forward (so Stage Manager swaps stages
-  normally), then Steam's real window is lined up over it and raised. Because Steam is hidden while
-  you are elsewhere, the strip shows a single Steam entry.
-- **Live-looking thumbnail.** With the Screen Recording permission, it takes a snapshot of Steam's
-  window about once a second while Steam is in front and paints it on the stand-in, so the strip
-  shows Steam's real window. Without the permission it falls back to a plain placeholder.
+- **Hides Steam when you switch away.** When another regular app comes to the front (or you click
+  the desktop), Steam Helper is hidden through the Accessibility API (the `AXHidden` attribute;
+  `NSRunningApplication.hide()` is refused for background-style apps). It is shown again when Steam
+  comes forward.
+- **Stage Manager mode** (the default; "Stage Manager mode" in the popover). SteamStage keeps a plain
+  window titled "Steam" that Stage Manager *can* manage, so Steam gets a stage of its own: it shows
+  in the strip and picking it replaces the current stage instead of joining it. Bringing Steam
+  forward first brings that window forward, then Steam's real window is lined up over it and
+  raised. The catch: Stage Manager only gives a window its own stage if its app is a regular app,
+  so while the stand-in exists SteamStage shows a Dock icon (it goes away when Steam quits). Marking
+  the window as a primary Stage Manager window in a background app does not work around this; the
+  window just stays on screen over the current stage.
+- **Hide-only mode** (untick "Stage Manager mode"). SteamStage stays a hidden background app with no
+  Dock icon or Cmd+Tab entry, and Steam still hides when you leave. But Steam has no stage or strip
+  entry: bringing it back from the Dock or Cmd+Tab just overlays it on whatever you are in.
+- **Live-looking thumbnail** (Stage Manager mode). With the Screen Recording permission, it takes a
+  snapshot of Steam's window about once a second while Steam is in front and paints it on the
+  stand-in, so the strip shows Steam's real window. Without the permission it falls back to a plain
+  placeholder.
+- **Open and close with Steam** (optional). SteamStage opens when Steam starts and quits about 20
+  seconds after Steam does (the delay covers Steam restarting itself to update). See below.
 - **Keeps the Steam icon.** Gives `Steam Helper.app` the Steam icon (a Finder-style custom icon, the
   only change made inside Steam's folder) and reapplies it if a Steam update removes it.
 - **Safety nets.** Hidden or minimised windows are restored when SteamStage quits; a circuit
@@ -50,24 +61,36 @@ ad hoc. A stable identity matters: macOS ties the permissions below to the code 
 ad-hoc signing every rebuild loses them (`tccutil reset Accessibility dev.local.steamstage`, then
 approve again).
 
-To start at login, tick **Start at login** in the popover (needs the app in a permanent location
-such as `/Applications`), or run `SteamStage --enable-login` once.
+## Starting up
+
+Pick one in the popover (both need the app in a permanent location such as `/Applications`):
+
+- **Open and close with Steam.** Installs a per-user launch agent,
+  `~/Library/LaunchAgents/dev.local.steamstage.follow-steam.plist`, that watches Steam's
+  `logs/bootstrap_log.txt` and, when Steam has just started, opens SteamStage. Nothing of SteamStage
+  stays running while Steam is closed. Also available as `SteamStage --follow-steam`.
+- **Start at login.** SteamStage runs all the time. Also available as `SteamStage --enable-login`.
+
+Before deleting the app, untick **Open and close with Steam** so the launch agent is removed.
 
 ## Permissions
 
 | Permission | Why |
 | --- | --- |
 | Accessibility | Hide/show Steam, read and set its window frame (required) |
-| Screen Recording | Snapshots of Steam's window for the strip thumbnail (optional) |
+| Screen Recording | Snapshots of Steam's window for the strip thumbnail (Stage Manager mode) |
 
-Both are requested on first launch. macOS may periodically re-confirm Screen Recording.
+Accessibility is requested on first launch. Screen Recording is only needed for the thumbnail in
+Stage Manager mode (the popover shows a button for it when the permission is missing). macOS may
+periodically re-confirm Screen Recording.
 
 ## Troubleshooting
 
 - Log: `~/Library/Logs/SteamStage.log`. `kill -USR1 $(pgrep -x SteamStage)` writes a dump of Steam's
   windows and the stand-in window state to it.
 - If Steam ever stays hidden, click its Dock icon or use **Show Steam now** in the popover.
-- Uncheck **Stand-in window for Stage Manager** to fall back to plain hide/restore.
+- Tick or untick **Stage Manager mode** in the popover to switch between stage-replacing (with a
+  Dock icon) and hide-only (no Dock icon).
 - The popover status line says so when Steam is open but its window process can't be found (Valve
   changed something).
 

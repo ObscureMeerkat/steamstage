@@ -7,16 +7,17 @@
 // from the Stage Manager strip it joins the stage you are in instead of replacing it.
 //
 // What this does:
-//  * When another regular app comes to the front, it minimises Steam's windows using the
-//    Accessibility API; when Steam comes forward again it restores only the windows it
-//    minimised itself.
-//  * Optional "stand-in window" mode: SteamStage keeps a plain window titled "Steam" that
-//    Stage Manager CAN manage. Bringing Steam forward first brings that window forward (so
+//  * When another regular app comes to the front, it hides Steam using the Accessibility API
+//    (minimising its windows only if that fails); when Steam comes forward again it shows it.
+//  * "Stage Manager mode" (default; a stand-in window): SteamStage keeps a plain window titled
+//    "Steam" that Stage Manager CAN manage. Bringing Steam forward first brings that window forward (so
 //    Stage Manager swaps stages normally), then puts Steam's real window on top of it,
 //    lined up to the same frame. If anything misbehaves, Steam's window is still restored.
 //    With the Screen Recording permission it also keeps a recent snapshot of Steam's window
 //    painted on the stand-in, so the Stage Manager strip shows Steam's real window.
-// It never changes Steam or injects anything.
+//  * Optional "Open and close with Steam": a launch agent opens SteamStage when Steam starts,
+//    and SteamStage quits shortly after Steam does.
+// It never injects anything into Steam.
 //
 // The controls live in a popover rather than an NSMenu: while Steam is in front its two
 // processes hand activation back and forth many times a second, and every handoff closes a
@@ -49,6 +50,93 @@ func log(_ s: String) {
         try? data.write(to: url)
     }
 }
+
+/// Big enough to be Steam's real window rather than its sign-in or updater window.
+func isMainSized(_ f: CGRect) -> Bool { f.width >= 800 && f.height >= 500 }
+
+// MARK: - Open and close with Steam
+
+let followAgentLabel = "dev.local.steamstage.follow-steam"
+let followAgentPlist = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/LaunchAgents/\(followAgentLabel).plist")
+/// Steam writes to this file as it starts (and now and then while it runs).
+let steamLogFile = FileManager.default.homeDirectoryForCurrentUser
+    .appendingPathComponent("Library/Application Support/Steam/logs/bootstrap_log.txt")
+
+func followAgentInstalled() -> Bool { FileManager.default.fileExists(atPath: followAgentPlist.path) }
+
+@discardableResult
+func launchctl(_ args: [String]) -> Int32 {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = args
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return -1 }
+    p.waitUntilExit()
+    return p.terminationStatus
+}
+
+/// A per-user launch agent: when Steam's log changes, run this app with --steam-check.
+func installFollowAgent() -> Bool {
+    guard let exe = Bundle.main.executablePath else { return false }
+    let plist: [String: Any] = [
+        "Label": followAgentLabel,
+        "ProgramArguments": [exe, "--steam-check"],
+        "WatchPaths": [steamLogFile.path],
+        "RunAtLoad": true,
+        "AssociatedBundleIdentifiers": [Bundle.main.bundleIdentifier ?? "dev.local.steamstage"],
+    ]
+    do {
+        try FileManager.default.createDirectory(at: followAgentPlist.deletingLastPathComponent(),
+                                                withIntermediateDirectories: true)
+        let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try data.write(to: followAgentPlist)
+    } catch {
+        log("follow agent: could not write plist: \(error)")
+        return false
+    }
+    let domain = "gui/\(getuid())"
+    launchctl(["bootout", "\(domain)/\(followAgentLabel)"]) // fails harmlessly if not loaded
+    usleep(300_000)
+    let r = launchctl(["bootstrap", domain, followAgentPlist.path])
+    log("follow agent installed; launchctl bootstrap -> \(r)")
+    return r == 0
+}
+
+func removeFollowAgent() {
+    launchctl(["bootout", "gui/\(getuid())/\(followAgentLabel)"])
+    try? FileManager.default.removeItem(at: followAgentPlist)
+    log("follow agent removed")
+}
+
+/// What the launch agent runs (no UI): open SteamStage if Steam has just started. It remembers
+/// which Steam it already handled, so quitting SteamStage by hand sticks until Steam next starts.
+func runSteamCheck() {
+    var steam: NSRunningApplication?
+    for _ in 0..<15 {
+        sleep(1)
+        steam = NSRunningApplication.runningApplications(withBundleIdentifier: steamMainBundleID).first
+        if steam != nil { break }
+    }
+    guard let s = steam else { return }
+    let session = "\(s.processIdentifier) \(Int(s.launchDate?.timeIntervalSince1970 ?? 0))"
+    let mark = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/SteamStage.steam-session")
+    if (try? String(contentsOf: mark, encoding: .utf8)) == session { return }
+    try? session.write(to: mark, atomically: true, encoding: .utf8)
+    let others = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+        .filter { $0.processIdentifier != getpid() }
+    guard others.isEmpty else { return }
+    log("follow agent: Steam started, opening SteamStage")
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+    p.arguments = ["-g", "-n", Bundle.main.bundlePath]
+    try? p.run()
+    p.waitUntilExit()
+}
+
+// MARK: - Accessibility helpers
 
 func axString(_ el: AXUIElement, _ attr: String) -> String? {
     var v: CFTypeRef?
@@ -114,12 +202,16 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusLabel: NSTextField!
     var enabledCheck: FirstMouseButton!
     var proxyCheck: FirstMouseButton!
+    var followCheck: FirstMouseButton!
     var loginCheck: FirstMouseButton!
     var loginNote: NSTextField!
     var screenNote: NSTextField!
     var screenBtn: FirstMouseButton!
 
     var enabled = UserDefaults.standard.object(forKey: "enabled") as? Bool ?? true
+    /// Stand-in window so Steam is a real Stage Manager citizen (own stage, replaces the current
+    /// one, shows in the strip). Costs a Dock icon for SteamStage while Steam is running. Turn it
+    /// off for hide-only mode: no Dock icon, but Steam just overlays whatever you are in.
     var proxyMode = UserDefaults.standard.object(forKey: "proxyMode") as? Bool ?? true
     var trusted = false
     var minimisedByUs: [AXUIElement] = []
@@ -136,6 +228,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return (r.width > 200 && r.height > 150) ? r : nil
     }()
     var iconRepairLogged = false
+    var followSteam = followAgentInstalled()
+    var steamGoneSince: Date?
     var revealTimes: [Date] = []
     var usrSource: DispatchSourceSignal?
 
@@ -160,6 +254,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if proxyMode && !screenOK { _ = CGRequestScreenCaptureAccess() }
         log("started; accessibility trusted=\(trusted); screenRecording=\(screenOK); enabled=\(enabled); standIn=\(proxyMode); steamVisible=\(steamRevealed)")
         refreshUI()
+
+        // `SteamStage --follow-steam` turns on "Open and close with Steam" (from a permanent location).
+        if CommandLine.arguments.contains("--follow-steam") && inPermanentLocation {
+            enableFollowSteam()
+            refreshUI()
+        }
 
         // `SteamStage --enable-login` registers the Start-at-login item (from a permanent location).
         if CommandLine.arguments.contains("--enable-login") {
@@ -219,6 +319,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.screenOK = scr
                 log("screen recording access changed to \(scr)")
             }
+            self.adoptOpenSteam()
+            self.quitIfSteamClosed()
             if self.popover.isShown { self.refreshUI() }
         }
 
@@ -301,8 +403,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusLabel = makeLabel("", secondary: true)
         enabledCheck = makeButton("Hide Steam when I switch to another app",
                                   #selector(toggleEnabled), checkbox: true)
-        proxyCheck = makeButton("Stand-in window for Stage Manager",
+        proxyCheck = makeButton("Stage Manager mode (adds a Dock icon)",
                                 #selector(toggleProxy), checkbox: true)
+        followCheck = makeButton("Open and close with Steam", #selector(toggleFollow), checkbox: true)
         loginCheck = makeButton("Start at login", #selector(toggleLogin), checkbox: true)
         loginNote = makeLabel("", secondary: true, wrap: true)
         screenNote = makeLabel("Allow Screen Recording so the Stage Manager strip can show Steam's real window.",
@@ -318,7 +421,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let axBtn = makeButton("Accessibility Settings…", #selector(openAccessibility))
         let quitBtn = makeButton("Quit SteamStage", #selector(quit))
 
-        let stack = NSStackView(views: [title, statusLabel, enabledCheck, proxyCheck, loginCheck, loginNote,
+        let stack = NSStackView(views: [title, statusLabel, enabledCheck, proxyCheck, followCheck, loginCheck, loginNote,
                                         screenNote, screenBtn, row, axBtn, quitBtn])
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -370,8 +473,13 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let status = SMAppService.mainApp.status
         loginCheck.state = (status == .enabled) ? .on : .off
         loginCheck.isEnabled = inPermanentLocation
+        followCheck.state = followSteam ? .on : .off
+        followCheck.isEnabled = inPermanentLocation
         if !inPermanentLocation {
-            loginNote.stringValue = "Move the app to a permanent folder to enable Start at login."
+            loginNote.stringValue = "Move the app to a permanent folder to enable these."
+            loginNote.isHidden = false
+        } else if followSteam {
+            loginNote.stringValue = "Opens when Steam starts and quits shortly after Steam does."
             loginNote.isHidden = false
         } else if status == .requiresApproval {
             loginNote.stringValue = "Approve SteamStage in System Settings, under Login Items."
@@ -441,6 +549,61 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshUI()
     }
 
+    func enableFollowSteam() {
+        guard installFollowAgent() else { return }
+        followSteam = true
+        steamGoneSince = nil
+        if SMAppService.mainApp.status == .enabled {
+            do {
+                try SMAppService.mainApp.unregister()
+                log("start-at-login item removed (replaced by opening with Steam)")
+            } catch {
+                log("could not remove the start-at-login item: \(error)")
+            }
+        }
+    }
+
+    @objc func toggleFollow() {
+        if followSteam {
+            removeFollowAgent()
+            followSteam = false
+        } else {
+            enableFollowSteam()
+        }
+        refreshUI()
+    }
+
+    /// In "open and close with Steam" mode, quit once Steam has been gone for a while (it briefly
+    /// disappears when it restarts itself, for example to update).
+    func quitIfSteamClosed() {
+        guard followSteam else { return }
+        let running = !NSRunningApplication.runningApplications(withBundleIdentifier: steamMainBundleID).isEmpty
+            || steamHelper() != nil
+        if running {
+            steamGoneSince = nil
+            return
+        }
+        guard let since = steamGoneSince else {
+            steamGoneSince = Date()
+            return
+        }
+        if Date().timeIntervalSince(since) >= 20 && !popover.isShown {
+            log("Steam is closed; quitting")
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// SteamStage may start after Steam, with Steam's window already in front and no activation
+    /// event to react to: give it its stand-in now.
+    func adoptOpenSteam() {
+        guard proxyMode, enabled, trusted, proxy == nil, !revealing,
+              isSteamID(NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+              let main = mainSteamWindow(), axBool(main, kAXMinimizedAttribute as String) != true,
+              let f = axFrame(main), isMainSized(f) else { return }
+        lastSteamFrame = f
+        beginReveal(activateSelf: true)
+    }
+
     @objc func toggleLogin() {
         let service = SMAppService.mainApp
         do {
@@ -448,6 +611,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 try service.unregister()
             } else {
                 try service.register()
+                // The two ways of starting up are alternatives.
+                if followSteam { removeFollowAgent(); followSteam = false }
             }
             log("login item status now \(service.status.rawValue)")
         } catch {
@@ -654,7 +819,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             proxy = w
             log("created stand-in window")
         }
-        if lastSteamFrame == nil, let main = mainSteamWindow(), let f = axFrame(main), f.width > 200 {
+        if lastSteamFrame == nil, let main = mainSteamWindow(), let f = axFrame(main), isMainSized(f) {
             lastSteamFrame = f
         }
         if let f = lastSteamFrame, let p = proxy {
@@ -694,6 +859,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// Bring the stand-in window forward (Stage Manager swaps stages), then put Steam on top.
     func beginReveal(activateSelf doActivate: Bool) {
+        if proxy == nil {
+            // Steam's main window isn't up yet (starting, sign-in, updating): no stand-in behind it.
+            guard let main = mainSteamWindow(), let f = axFrame(main), isMainSized(f) else {
+                restoreWindows()
+                return
+            }
+            lastSteamFrame = f
+        }
         // Safety net: if this keeps firing, something is fighting us. Give up and go back to
         // the plain behaviour rather than keep pulling focus.
         let now = Date()
@@ -726,7 +899,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 guard let self = self else { return }
                 if let p = self.proxy, let main = self.mainSteamWindow() {
-                    setAXFrame(main, axRect(fromNS: p.frame))
+                    if let f = axFrame(main), isMainSized(f) { setAXFrame(main, axRect(fromNS: p.frame)) }
                     _ = AXUIElementPerformAction(main, kAXRaiseAction as CFString)
                 }
                 self.steamRevealed = true
@@ -814,7 +987,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func syncProxyToSteam() {
         guard proxyMode, steamRevealed, !revealing, let p = proxy, p.isVisible,
               let main = mainSteamWindow(), axBool(main, kAXMinimizedAttribute as String) != true,
-              let f = axFrame(main) else { return }
+              let f = axFrame(main), isMainSized(f) else { return }
         lastSteamFrame = f
         let t = nsRect(fromAX: f)
         if abs(t.origin.x - p.frame.origin.x) > 2 || abs(t.origin.y - p.frame.origin.y) > 2
@@ -871,18 +1044,18 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard trusted else { return }
         // Remember where the main window is, so the stand-in window and the next reveal match it.
         if let main = mainSteamWindow(), axBool(main, kAXMinimizedAttribute as String) != true,
-           let f = axFrame(main) {
+           let f = axFrame(main), isMainSized(f) {
             lastSteamFrame = f
             UserDefaults.standard.set(NSStringFromRect(f), forKey: "lastFrame")
         }
         steamRevealed = false
 
-        // With the stand-in window, hide Steam's app outright (like Cmd+H). A merely minimised
-        // window still shows up as a second Steam entry in the Stage Manager strip; a hidden
-        // app does not show up there at all, leaving only the stand-in.
+        // Hide Steam's app outright (like Cmd+H). A merely minimised window still shows up as a
+        // Steam entry in the Stage Manager strip; a hidden app does not show up there at all.
+        // (With the stand-in window on, that leaves only the stand-in in the strip.)
         // NSRunningApplication.hide() is refused for Steam Helper (it is a background-style app),
         // but the Accessibility "hidden" attribute on the app works.
-        if proxyMode, steamHelper() != nil {
+        if steamHelper() != nil {
             if steamAppHidden() { return }
             if setSteamAppHidden(true) {
                 log("hide: Steam Helper hidden")
@@ -952,6 +1125,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         log("restored \(minimisedByUs.count) Steam window(s)")
         minimisedByUs.removeAll()
     }
+}
+
+// Run by the launch agent: just check for Steam, with no UI.
+if CommandLine.arguments.contains("--steam-check") {
+    runSteamCheck()
+    exit(0)
 }
 
 let app = NSApplication.shared
