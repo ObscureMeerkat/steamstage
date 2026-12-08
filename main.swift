@@ -13,8 +13,9 @@
 //    "Steam" that Stage Manager CAN manage. Bringing Steam forward first brings that window forward (so
 //    Stage Manager swaps stages normally), then puts Steam's real window on top of it,
 //    lined up to the same frame. If anything misbehaves, Steam's window is still restored.
-//    With the Screen Recording permission it also keeps a recent snapshot of Steam's window
-//    painted on the stand-in, so the Stage Manager strip shows Steam's real window.
+//    The stand-in shows art from your last played game (ArtCard.swift; no permission needed),
+//    or, if you turn on "Live preview", snapshots of Steam's window, so the Stage Manager
+//    strip shows the real thing. Only that option uses the Screen Recording permission.
 //  * Optional "Open and close with Steam": a launch agent opens SteamStage when Steam starts,
 //    and SteamStage quits shortly after Steam does.
 // It never injects anything into Steam.
@@ -202,6 +203,8 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusLabel: NSTextField!
     var enabledCheck: FirstMouseButton!
     var proxyCheck: FirstMouseButton!
+    var liveCheck: FirstMouseButton!
+    var liveNote: NSTextField!
     var followCheck: FirstMouseButton!
     var loginCheck: FirstMouseButton!
     var loginNote: NSTextField!
@@ -233,7 +236,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var revealTimes: [Date] = []
     var usrSource: DispatchSourceSignal?
 
-    // Snapshot of Steam's window shown on the stand-in (needs Screen Recording permission)
+    // What the stand-in shows: art from your last played game, or with live preview on,
+    // snapshots of Steam's window (the only thing that needs Screen Recording).
+    var livePreview = UserDefaults.standard.bool(forKey: "livePreview")
+    var proxyArtView: ArtView?
     var screenOK = false
     var capturing = false
     var lastSnapshot: NSImage?
@@ -251,8 +257,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         trusted = AXIsProcessTrustedWithOptions(opts)
         steamRevealed = hasVisibleSteamWindow()
         screenOK = CGPreflightScreenCaptureAccess()
-        if proxyMode && !screenOK { _ = CGRequestScreenCaptureAccess() }
-        log("started; accessibility trusted=\(trusted); screenRecording=\(screenOK); enabled=\(enabled); standIn=\(proxyMode); steamVisible=\(steamRevealed)")
+        // Live preview is off until ticked. Installs from before the setting existed that had
+        // already allowed Screen Recording keep it on.
+        if UserDefaults.standard.object(forKey: "livePreview") == nil {
+            livePreview = screenOK
+            UserDefaults.standard.set(livePreview, forKey: "livePreview")
+        }
+        if proxyMode && livePreview && !screenOK { _ = CGRequestScreenCaptureAccess() }
+        log("started; accessibility trusted=\(trusted); screenRecording=\(screenOK); livePreview=\(livePreview); enabled=\(enabled); standIn=\(proxyMode); steamVisible=\(steamRevealed)")
         refreshUI()
 
         // `SteamStage --follow-steam` turns on "Open and close with Steam" (from a permanent location).
@@ -303,7 +315,10 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Check at start-up and once a minute (cheap: two file checks while Steam runs).
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.ensureSteamIcon() }
-        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.ensureSteamIcon() }
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.ensureSteamIcon()
+            self?.updateArtCard()
+        }
 
         // Pick up the permission being granted without needing a relaunch.
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -405,10 +420,12 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                   #selector(toggleEnabled), checkbox: true)
         proxyCheck = makeButton("Stage Manager mode (adds a Dock icon)",
                                 #selector(toggleProxy), checkbox: true)
+        liveCheck = makeButton("Live preview (uses Screen Recording)", #selector(toggleLive), checkbox: true)
+        liveNote = makeLabel("", secondary: true, wrap: true)
         followCheck = makeButton("Open and close with Steam", #selector(toggleFollow), checkbox: true)
         loginCheck = makeButton("Start at login", #selector(toggleLogin), checkbox: true)
         loginNote = makeLabel("", secondary: true, wrap: true)
-        screenNote = makeLabel("Allow Screen Recording so the Stage Manager strip can show Steam's real window.",
+        screenNote = makeLabel("Live preview needs Screen Recording. Allow it, or untick Live preview.",
                                secondary: true, wrap: true)
         screenBtn = makeButton("Screen Recording Settings…", #selector(openScreenRecording))
 
@@ -421,8 +438,9 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let axBtn = makeButton("Accessibility Settings…", #selector(openAccessibility))
         let quitBtn = makeButton("Quit SteamStage", #selector(quit))
 
-        let stack = NSStackView(views: [title, statusLabel, enabledCheck, proxyCheck, followCheck, loginCheck, loginNote,
-                                        screenNote, screenBtn, row, axBtn, quitBtn])
+        let stack = NSStackView(views: [title, statusLabel, enabledCheck, proxyCheck, liveCheck, liveNote,
+                                        screenNote, screenBtn, followCheck, loginCheck, loginNote,
+                                        row, axBtn, quitBtn])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -488,7 +506,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             loginNote.isHidden = true
         }
 
-        let needScreen = proxyMode && !screenOK
+        liveCheck.state = livePreview ? .on : .off
+        liveCheck.isEnabled = proxyMode
+        liveNote.isHidden = !proxyMode
+        liveNote.stringValue = livePreview
+            ? "Takes pictures of Steam's window only, while Steam is in front. Nothing is saved or sent."
+            : "Off: the strip shows art from your last played game. Nothing on screen is captured."
+
+        let needScreen = proxyMode && livePreview && !screenOK
         screenNote.isHidden = !needScreen
         screenBtn.isHidden = !needScreen
 
@@ -546,6 +571,21 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             steamRevealed = true
         }
         log("standIn=\(proxyMode)")
+        refreshUI()
+    }
+
+    @objc func toggleLive() {
+        livePreview.toggle()
+        UserDefaults.standard.set(livePreview, forKey: "livePreview")
+        if livePreview {
+            if !screenOK { _ = CGRequestScreenCaptureAccess() }
+        } else {
+            // Drop the picture we have at once.
+            lastSnapshot = nil
+            proxyImageView?.image = nil
+        }
+        updateArtCard()
+        log("livePreview=\(livePreview)")
         refreshUI()
     }
 
@@ -708,7 +748,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func makeProxyContent() -> NSView {
         let root = NSView()
-        // Fallback shown until a snapshot of Steam's window exists (or without the permission).
+        // Plain card, for when there is no game art and no snapshot.
         let fb = NSView()
         fb.wantsLayer = true
         fb.layer?.backgroundColor = NSColor(calibratedRed: 0.09, green: 0.14, blue: 0.22, alpha: 1).cgColor
@@ -729,13 +769,14 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stack.centerXAnchor.constraint(equalTo: fb.centerXAnchor).isActive = true
         stack.centerYAnchor.constraint(equalTo: fb.centerYAnchor).isActive = true
 
+        let art = ArtView(frame: .zero)
+
         let iv = NSImageView()
         iv.imageScaling = .scaleAxesIndependently
         iv.imageAlignment = .alignCenter
         iv.image = lastSnapshot
-        fb.isHidden = (lastSnapshot != nil)
 
-        for v in [fb, iv] {
+        for v in [fb, art, iv] {
             v.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(v)
             NSLayoutConstraint.activate([
@@ -746,14 +787,29 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ])
         }
         proxyImageView = iv
+        proxyArtView = art
         proxyFallback = fb
+        updateArtCard()
         return root
+    }
+
+    /// Keep the card under the snapshot showing whatever you played last.
+    func updateArtCard() {
+        guard let view = proxyArtView else { return }
+        let art = lastPlayedArt()
+        if art != view.art {
+            view.show(art)
+            log(art.map { "art card: showing game \($0.appID)" } ?? "art card: no game art found")
+        }
+        view.isHidden = (view.art == nil || lastSnapshot != nil)
+        proxyFallback?.isHidden = (lastSnapshot != nil)
     }
 
     /// Paint the latest snapshot of Steam's window onto the stand-in.
     func applySnapshot(_ img: NSImage) {
         lastSnapshot = img
         proxyImageView?.image = img
+        proxyArtView?.isHidden = true
         proxyFallback?.isHidden = true
     }
 
@@ -761,7 +817,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// strip, which draws the stand-in, shows Steam's actual window instead of a placeholder.
     func captureSteamSnapshot() {
         guard #available(macOS 14.0, *) else { return }
-        guard proxyMode, enabled, trusted, screenOK, steamRevealed, !revealing, !capturing,
+        guard proxyMode, livePreview, enabled, trusted, screenOK, steamRevealed, !revealing, !capturing,
               proxy != nil else { return }
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
         guard isSteamID(front) else { return }
@@ -785,6 +841,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 cfg.showsCursor = false
                 cfg.ignoreShadowsSingleWindow = true
                 let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                guard self.livePreview else { return } // unticked while this was in flight
                 let first = (self.lastSnapshot == nil)
                 self.applySnapshot(NSImage(cgImage: img, size: w.frame.size))
                 if first { log("first Steam snapshot captured (\(img.width)x\(img.height))") }
@@ -819,6 +876,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             proxy = w
             log("created stand-in window")
         }
+        updateArtCard()
         if lastSteamFrame == nil, let main = mainSteamWindow(), let f = axFrame(main), isMainSized(f) {
             lastSteamFrame = f
         }
@@ -831,6 +889,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
         proxy?.orderOut(nil)
         proxy = nil
         proxyImageView = nil
+        proxyArtView = nil
         proxyFallback = nil
         if NSApp.activationPolicy() != .accessory {
             NSApp.setActivationPolicy(.accessory)
@@ -1049,6 +1108,7 @@ final class Controller: NSObject, NSApplicationDelegate, NSWindowDelegate {
             UserDefaults.standard.set(NSStringFromRect(f), forKey: "lastFrame")
         }
         steamRevealed = false
+        updateArtCard()
 
         // Hide Steam's app outright (like Cmd+H). A merely minimised window still shows up as a
         // Steam entry in the Stage Manager strip; a hidden app does not show up there at all.

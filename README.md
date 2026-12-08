@@ -11,6 +11,10 @@ treat that window as part of the Steam app. Out of the box that means:
 
 SteamStage fixes both, without injecting anything into Steam or changing its code.
 
+> **Screen Recording is optional.** SteamStage works without it. It is only used by the "Live
+> preview" option, which is off unless you turn it on. See
+> [Privacy and permissions](#privacy-and-permissions).
+
 ## What it does
 
 - **Hides Steam when you switch away.** When another regular app comes to the front (or you click
@@ -28,10 +32,11 @@ SteamStage fixes both, without injecting anything into Steam or changing its cod
 - **Hide-only mode** (untick "Stage Manager mode"). SteamStage stays a hidden background app with no
   Dock icon or Cmd+Tab entry, and Steam still hides when you leave. But Steam has no stage or strip
   entry: bringing it back from the Dock or Cmd+Tab just overlays it on whatever you are in.
-- **Live-looking thumbnail** (Stage Manager mode). With the Screen Recording permission, it takes a
-  snapshot of Steam's window about once a second while Steam is in front and paints it on the
-  stand-in, so the strip shows Steam's real window. Without the permission it falls back to a plain
-  placeholder.
+- **A thumbnail in the strip** (Stage Manager mode), in one of two styles:
+  - *Game art* (the default): the artwork and logo of the installed game you played last, read from
+    files Steam already keeps on your Mac. No extra permission.
+  - *Live preview* (tick it in the popover): pictures of Steam's own window, so the strip shows what
+    you were looking at. Needs the Screen Recording permission.
 - **Open and close with Steam** (optional). SteamStage opens when Steam starts and quits about 20
   seconds after Steam does (the delay covers Steam restarting itself to update). See below.
 - **Keeps the Steam icon.** Gives `Steam Helper.app` the Steam icon (a Finder-style custom icon, the
@@ -73,16 +78,49 @@ Pick one in the popover (both need the app in a permanent location such as `/App
 
 Before deleting the app, untick **Open and close with Steam** so the launch agent is removed.
 
-## Permissions
+## Privacy and permissions
 
-| Permission | Why |
-| --- | --- |
-| Accessibility | Hide/show Steam, read and set its window frame (required) |
-| Screen Recording | Snapshots of Steam's window for the strip thumbnail (Stage Manager mode) |
+| Permission | Needed? | What SteamStage does with it |
+| --- | --- | --- |
+| Accessibility | Required | Hides and shows Steam; reads and sets its window's position and size, and reads its title. Asked for on first launch. |
+| Screen Recording | Optional | Only for **Live preview**: still pictures of Steam's window. |
 
-Accessibility is requested on first launch. Screen Recording is only needed for the thumbnail in
-Stage Manager mode (the popover shows a button for it when the permission is missing). macOS may
-periodically re-confirm Screen Recording.
+SteamStage has no networking code. Nothing it reads or captures leaves your Mac.
+
+### Why "Screen Recording"?
+
+macOS has a single permission for every way of looking at another app's window, from one still
+picture to video of the whole screen. The name and the system prompt are therefore much broader
+than what SteamStage does.
+
+**With Live preview off (the default),** SteamStage does not ask for the permission and captures
+nothing.
+
+**With Live preview on:**
+
+- It takes still pictures, not video or audio, of **one window: Steam's largest**. To find that
+  window it asks macOS for the list of on-screen windows and picks Steam's.
+- It does so about once a second, **only while Steam is the app in front**.
+- Only the latest picture is kept, in memory, to draw on the stand-in window. It is dropped when
+  Steam quits or you untick Live preview.
+- No picture is ever written to disk.
+
+The permission itself would let an app capture anything on screen, so granting it means trusting
+that app. You can check this one: the capture is a single short function, `captureSteamSnapshot()`
+in [`main.swift`](main.swift), and you build the app yourself. To withdraw the permission, use
+System Settings, Privacy & Security, Screen Recording (called "Screen & System Audio Recording" on
+newer macOS). macOS may ask you to re-confirm it from time to time.
+
+### Files it reads and writes
+
+- **For the game art card** it reads each installed game's record (`steamapps/appmanifest_*.acf`)
+  for the last-played time, Steam's list of library folders, and pictures from
+  `appcache/librarycache`. It does not open your Steam account's config files. Libraries on external
+  drives or in Desktop, Documents or Downloads are skipped, so macOS never has to prompt for them.
+- **It writes** its settings; a log at `~/Library/Logs/SteamStage.log` (what it did, Steam's window
+  titles and sizes, and the name of the app in front at those moments; never pictures); a small
+  `SteamStage.steam-session` marker next to it; the launch agent if you tick Open and close with
+  Steam; and the icon on `Steam Helper.app`.
 
 ## Troubleshooting
 
@@ -91,6 +129,8 @@ periodically re-confirm Screen Recording.
 - If Steam ever stays hidden, click its Dock icon or use **Show Steam now** in the popover.
 - Tick or untick **Stage Manager mode** in the popover to switch between stage-replacing (with a
   Dock icon) and hide-only (no Dock icon).
+- A plain card with the Steam icon in the strip means no installed game has a last-played time and
+  cached art yet.
 - The popover status line says so when Steam is open but its window process can't be found (Valve
   changed something).
 
@@ -107,8 +147,9 @@ xcrun actool icon/AppIcon.icon --compile icon/out --platform macosx \
 
 ## Caveats
 
-- It relies on undocumented Stage Manager behaviour and on Steam's current process layout
-  (`com.valvesoftware.steam` and `com.valvesoftware.steam.helper`); either could change.
+- It relies on undocumented Stage Manager behaviour, on Steam's current process layout
+  (`com.valvesoftware.steam` and `com.valvesoftware.steam.helper`) and, for the game art, on how
+  Steam lays out its files; any of these could change.
 - Use at your own risk. SteamStage hides and repositions another app's window and adds a custom icon
   inside Steam's own folder (`Steam Helper.app`); it never injects code into Steam.
 
@@ -120,5 +161,5 @@ The code is released under the [MIT License](LICENSE). That covers the code only
   Corporation. The icon files under `icon/` are derived from the Steam logo and remain Valve's; if
   you redistribute a build commercially, or just want to be safe, replace them with your own
   artwork, or delete the `icon/` folder and the app builds with the default icon. (The Steam
-  icon that SteamStage puts on `Steam Helper.app` is read from your own Steam install at run
-  time, not from this repository.)
+  icon that SteamStage puts on `Steam Helper.app`, and the game art on the card, are read from your
+  own Steam install at run time, not from this repository.)

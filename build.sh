@@ -11,7 +11,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 if [ -f icon/out/AppIcon.icns ] && [ -f icon/out/Assets.car ]; then
     cp icon/out/AppIcon.icns icon/out/Assets.car "$APP/Contents/Resources/"
 fi
-swiftc -O -swift-version 5 main.swift -o "$APP/Contents/MacOS/SteamStage"
+swiftc -O -swift-version 5 main.swift ArtCard.swift -o "$APP/Contents/MacOS/SteamStage"
 cp Info.plist "$APP/Contents/Info.plist"
 # Sign with a local Apple Development identity if there is one: its signature stays the same
 # across rebuilds, so the Accessibility approval isn't lost every time. Otherwise ad-hoc.
